@@ -1,6 +1,6 @@
 # BDM Inventory Intelligence
 
-### Check out my protfoliio website for more on me: [https://dawsonconlon.github.io/](url)
+### Check out my protfoliio website for more on me: [https://dawsonconlon.github.io/](url) (copy and paste in new tab)
 
 A web-based inventory decision-support tool that answers one question: **which drugs, at which sites, have seven days of supply or less?**
 
