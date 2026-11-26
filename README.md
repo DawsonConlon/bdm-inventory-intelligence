@@ -1,5 +1,7 @@
 # BDM Inventory Intelligence
 
+### Check out my protfoliio website for more on me: h[ttps://dawsonconlon.github.io/](url)
+
 A web-based inventory decision-support tool that answers one question: **which drugs, at which sites, have seven days of supply or less?**
 
 Built with Streamlit and SQLite. Designed for hospital pharmacy environments where supply disruptions carry direct patient-care risk.
@@ -34,7 +36,7 @@ The primary view. Every drug-site pair at 7 days of supply or less is surfaced h
 
 ![Full Inventory](docs/screenshots/full-inventory.webp)
 
-A complete view of all 25 drug-site combinations across all alert states. Rows are color-coded by alert level: maroon (critical + shortage), orange (critical), amber (concern, 8–14 days), grey (untracked or negative quantity), and no fill for healthy stock (greater than 14 days). This tab lets a pharmacist confirm the full picture — not just what is urgent, but what is trending toward critical and what is comfortable.
+A complete view of all 25 drug-site combinations across all alert states. Rows are color-coded by alert level: maroon (critical + shortage), orange (critical), amber (concern, 8–14 days), grey (untracked or negative quantity), and no fill for healthy stock (greater than 14 days). This tab lets a pharmacist confirm the full picture — not just what is urgent, but what is trending toward critical and what is comfortable. There is a legend with the colors that will be showed below.
 
 ---
 
@@ -42,7 +44,7 @@ A complete view of all 25 drug-site combinations across all alert states. Rows a
 
 ![Sidebar Legends](docs/screenshots/sidebar-legends.webp)
 
-The sidebar provides cascading geography filters — Region, Province, City, Site — that narrow both tabs simultaneously. Each level updates based on the selection above it, so the options always reflect what is actually in scope. Below the filters, two reference legends are always visible: the alert level legend explaining what each row color means operationally, and the Health Canada Shortage Tiers legend defining Tier 1 (Manageable), Tier 2 (Serious), and Tier 3 (Critical) with plain-language descriptions sourced from Health Canada classifications.
+The sidebar provides cascading geography filters — Region, Province, City, Site that narrows all tables simultaneously. Below the filters, two reference legends are always visible: the alert level legend explaining what each row color means operationally, and the Health Canada Shortage Tiers legend defining Tier 1 (Manageable), Tier 2 (Serious), and Tier 3 (Critical) with plain-language descriptions sourced from Health Canada classifications.
 
 ---
 
@@ -51,6 +53,10 @@ The sidebar provides cascading geography filters — Region, Province, City, Sit
 ![Procurement History](docs/screenshots/procurement-history.webp)
 
 Selecting any drug-site pair from the Critical Alerts tab opens a procurement history panel. It shows the five most recent orders with order date, distributor, quantity on hand at the time of order, days since the previous order, units consumed between orders, quantity ordered, unit cost, days to delivery, and status. Three summary metrics at the top show average lead time (delivered orders only), average unit cost, and total orders over the past six months. Units consumed is a derived field calculated from consecutive order records rather than direct dispensing logs.
+
+# Machine Leanring Applications
+
+The idea of the procurement history is to start collecting data that can be used to train a ML model to forecast stock and tell users when they should order more of an item. If we collect how much a site uses and how long it takes to get a drug we could train a model to make these predictions. Implenting these predictions can guide users and prevent shortages, advice sites to send drugs to other sites that may need them etc.
 
 ---
 
