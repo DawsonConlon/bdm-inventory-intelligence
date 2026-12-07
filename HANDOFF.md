@@ -49,7 +49,7 @@ Files currently in the repo:
 - `.gitignore` — excludes `data/bdm.db`, `.DS_Store`, `__pycache__`
 - `data/seed.py` — database seed script (complete and working)
 - `app.py` — Streamlit UI (Pieces 3–5 — complete, tabs + procurement detail panel)
-- `data/seed.py` — seeds 5 tables: distributors, sites, drugs, inventory_snapshots, purchase_orders (471 procurement rows)
+- `data/seed.py` — seeds 6 tables: distributors, sites, drugs, stock_items, inventory_snapshots, purchase_orders (471 procurement rows)
 - `.streamlit/config.toml` — global theme: `#1F2123` background, `#2B2E31` sidebar, `#E6E7E8` text, `#F4A982` accent, `#90330B` shortage row highlight
 - `.claude/launch.json` — browser preview config for Claude Code desktop app
 
@@ -85,7 +85,9 @@ bdm-inventory-intelligence/
 
 ---
 
-## Database Design — 5 Tables
+## Database Design — 6 Tables
+
+Keys (added 2026-12-07): every table has a unique primary key that is never reused. `stock_items` (one row per site/drug pair, `item_id` = `ITM000001`..`ITM000025`) links the two fact tables: `inventory_snapshots.item_id` and `purchase_orders.item_id` are foreign keys to it. `inventory_snapshots.inventory_id` (`INV000001`, derived from `snapshot_id`) is shown in both dashboard tabs; `purchase_orders.order_id` (`PO000001`..`PO000471`) is shown in the procurement table. Foreign keys are enforced during seeding (`PRAGMA foreign_keys = ON`).
 
 ### Table 1: `sites` (simulated)
 
@@ -179,7 +181,7 @@ Alert levels: `critical` (≤7 days), `concern` (8–14 days), `none` (>14 days)
 
 471 rows. 6 months of procurement history (May 12 – Nov 11, 2026). Generated programmatically with `random.Random(42)` fixed seed — reproducible on every run.
 
-Key columns: `order_id`, `site_id`, `drug_id`, `distributor_id`, `order_date`, `delivery_date`, `lead_time_days`, `unit_cost`, `quantity_ordered`, `status` (delivered / in_transit / pending)
+Key columns: `order_id` (PK, `PO000001`), `item_id` (FK → stock_items), `site_id`, `drug_id`, `distributor_id`, `order_date`, `delivery_date`, `lead_time_days`, `unit_cost`, `quantity_ordered`, `status` (delivered / in_transit / pending)
 
 Distributor assignment logic:
 - Innomar (DIST03) is primary for Acetylcholine (D1 — shortage drug); fastest lead 1–4 days
@@ -251,7 +253,7 @@ ORDER  BY i.days_of_supply ASC;
 ## Current State — End of Day 7 (2026-11-16)
 
 **Complete:**
-- `data/seed.py` — idempotent, runs cleanly, all 5 tables populated, view created, 471 POs seeded
+- `data/seed.py` — idempotent, runs cleanly, all 6 tables populated, view created, 471 POs seeded
 - `requirements.txt`
 - `.gitignore`
 - All data designed, approved, and seeded
@@ -276,7 +278,7 @@ On first run, `app.py` auto-seeds the database if `data/bdm.db` is missing. Use 
 - Geography sidebar filters cascade correctly and include all sites
 - Sidebar legends: alert level colors + Tier 1/2/3 definitions with healthproductshortages.ca credit
 - "View procurement history for:" selectbox — pick any drug/site, shows avg lead time, avg unit cost, 5 most recent POs
-- Procurement table columns: Order Date | Distributor | Qty on Hand | Days Since Last Order | Units Used | Qty Ordered | Unit Cost ($) | Days to Delivery | Status
+- Procurement table columns: Order ID | Order Date | Distributor | Qty on Hand | Days Since Last Order | Units Used | Qty Ordered | Unit Cost ($) | Days to Delivery | Status
 - Tab 2 (Full Inventory): all 25 rows, Shortage column present, same geography filters, color-coded by alert level
 - Theme: #1F2123 background, #E6E7E8 text, #F4A982 warm peach accent (Dawson's final values)
 

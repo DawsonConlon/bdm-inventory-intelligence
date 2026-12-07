@@ -44,6 +44,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
     conn.executescript("""
         DROP TABLE IF EXISTS purchase_orders;
         DROP TABLE IF EXISTS inventory_snapshots;
+        DROP TABLE IF EXISTS stock_items;
         DROP TABLE IF EXISTS drugs;
         DROP TABLE IF EXISTS sites;
         DROP TABLE IF EXISTS distributors;
@@ -75,10 +76,22 @@ def create_tables(conn: sqlite3.Connection) -> None:
             notes                TEXT
         );
 
+        -- stock_items: one row per drug carried at a site (5 sites x 5 drugs = 25 rows).
+        -- This is the link between inventory and procurement: every inventory
+        -- snapshot and every purchase order points at one stock item.
+        CREATE TABLE stock_items (
+            item_id  TEXT PRIMARY KEY,                               -- 'ITM000001'
+            site_id  TEXT NOT NULL REFERENCES sites(site_id),
+            drug_id  TEXT NOT NULL REFERENCES drugs(drug_id),
+            UNIQUE (site_id, drug_id)                                -- a drug appears once per site
+        );
+
         -- inventory_snapshots: stock level of one drug at one site on one date.
         -- This is the core table the dashboard is built on (5 sites x 5 drugs = 25 rows).
         CREATE TABLE inventory_snapshots (
             snapshot_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            inventory_id       TEXT    NOT NULL UNIQUE,              -- 'INV000001', shown in the UI
+            item_id            TEXT    NOT NULL REFERENCES stock_items(item_id),  -- foreign key to stock_items
             site_id            TEXT    NOT NULL REFERENCES sites(site_id),   -- foreign key to sites
             drug_id            TEXT    NOT NULL REFERENCES drugs(drug_id),   -- foreign key to drugs
             snapshot_date      TEXT    NOT NULL,
@@ -88,7 +101,8 @@ def create_tables(conn: sqlite3.Connection) -> None:
             avg_daily_usage_30d REAL    NOT NULL,   -- units used per day, last 30 days
             days_of_supply     REAL,                -- qty / avg 7d usage; NULL when it can't be trusted
             display_qty        TEXT    NOT NULL,    -- ready-to-show text, e.g. '7,700 tablets' or 'N/A'
-            alert_level        TEXT    NOT NULL     -- 'critical' / 'concern' / 'none' / 'untracked'
+            alert_level        TEXT    NOT NULL,    -- 'critical' / 'concern' / 'none' / 'untracked'
+            UNIQUE (item_id, snapshot_date)         -- one stock count per item per day
         );
 
         -- distributors: Canadian hospital drug distributors.
@@ -103,8 +117,9 @@ def create_tables(conn: sqlite3.Connection) -> None:
         -- Lead times and costs vary by distributor — this is the data that
         -- feeds future ML models for reorder-point and lead-time prediction.
         CREATE TABLE purchase_orders (
-            order_id               TEXT PRIMARY KEY,
-            site_id                TEXT    NOT NULL REFERENCES sites(site_id),
+            order_id               TEXT PRIMARY KEY,                    -- 'PO000001'
+            item_id                TEXT    NOT NULL REFERENCES stock_items(item_id),
+            site_id               TEXT    NOT NULL REFERENCES sites(site_id),
             drug_id                TEXT    NOT NULL REFERENCES drugs(drug_id),
             distributor_id         TEXT    NOT NULL REFERENCES distributors(distributor_id),
             order_date             TEXT    NOT NULL,   -- ISO date
@@ -213,6 +228,45 @@ def insert_drugs(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Stock items
+# ---------------------------------------------------------------------------
+
+# Every (site, drug) pair gets one permanent item_id. Pairs are numbered drug
+# first, then site (D1 at S01..S05, then D2 ...), the same order the inventory
+# snapshots are listed in below.
+_ITEM_IDS = {
+    (site_id, drug_id): f"ITM{n:06d}"
+    for n, (drug_id, site_id) in enumerate(
+        ((d, s) for d in ["D1", "D2", "D3", "D4", "D5"]
+                for s in ["S01", "S02", "S03", "S04", "S05"]),
+        start=1,
+    )
+}
+
+
+def insert_stock_items(conn: sqlite3.Connection) -> None:
+    '''
+    Insert one stock_items row per site/drug pair (25 rows).
+
+    Must run before inventory_snapshots and purchase_orders, since both
+    tables reference stock_items.item_id as a foreign key.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        An open connection to the SQLite database file.
+
+    Returns
+    -------
+    None
+    '''
+    conn.executemany(
+        "INSERT INTO stock_items (item_id, site_id, drug_id) VALUES (?,?,?)",
+        [(item_id, site_id, drug_id) for (site_id, drug_id), item_id in _ITEM_IDS.items()],
+    )
+
+
+# ---------------------------------------------------------------------------
 # Inventory snapshots
 # ---------------------------------------------------------------------------
 
@@ -264,7 +318,8 @@ def _snap(site_id, drug_id, qty, avg7, avg30, days, alert, tracking, unit):
         # e.g. 7700 -> "7,700 tablets"
         display = f"{int(qty):,} {unit}"
     # Tuple order must match the column list in insert_inventory_snapshots().
-    return (site_id, drug_id, SNAPSHOT_DATE, qty_val, tracking, avg7, avg30, days_val, display, alert)
+    item_id = _ITEM_IDS[(site_id, drug_id)]
+    return (item_id, site_id, drug_id, SNAPSHOT_DATE, qty_val, tracking, avg7, avg30, days_val, display, alert)
 
 
 def insert_inventory_snapshots(conn: sqlite3.Connection) -> None:
@@ -327,15 +382,24 @@ def insert_inventory_snapshots(conn: sqlite3.Connection) -> None:
         _snap("S04","D5", 1800, 120,  115,  15.0, "none",      "tracked",   "tablets"),
         _snap("S05","D5", 1200, 100,  95,   12.0, "concern",   "tracked",   "tablets"),
     ]
-    # snapshot_id is not listed: AUTOINCREMENT fills it in automatically.
-    # Here we name the columns explicitly because we are skipping one.
+    # snapshot_id is not listed: AUTOINCREMENT fills it in automatically
+    # (1, 2, 3 ... in the order rows are inserted). inventory_id is the
+    # readable version of that same number, e.g. snapshot 1 -> 'INV000001'.
+    # It is filled in with an UPDATE right after the insert so it always
+    # matches the counter SQLite assigned.
     conn.executemany(
         """INSERT INTO inventory_snapshots
-           (site_id, drug_id, snapshot_date, qty_on_hand, tracking_status,
-            avg_daily_usage_7d, avg_daily_usage_30d, days_of_supply,
-            display_qty, alert_level)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        rows,
+           (inventory_id, item_id, site_id, drug_id, snapshot_date, qty_on_hand,
+            tracking_status, avg_daily_usage_7d, avg_daily_usage_30d,
+            days_of_supply, display_qty, alert_level)
+           VALUES ('pending-' || ? || '-' || ?, ?,?,?,?,?,?,?,?,?,?,?)""",
+        # 'pending-<item_id>-<date>' is a unique placeholder until the UPDATE below
+        [(r[0], r[3]) + r for r in rows],
+    )
+    conn.execute(
+        """UPDATE inventory_snapshots
+           SET inventory_id = 'INV' || printf('%06d', snapshot_id)
+           WHERE inventory_id LIKE 'pending-%'"""
     )
 
 
@@ -486,7 +550,7 @@ def seed_purchase_orders(conn: sqlite3.Connection) -> None:
                     status = "pending"
 
                 pair_orders.append({
-                    "order_id":      f"PO{order_num:04d}",
+                    "order_id":      f"PO{order_num:06d}",
                     "site_id":       site_id,
                     "drug_id":       drug_id,
                     "order_date":    order_date,
@@ -528,12 +592,13 @@ def seed_purchase_orders(conn: sqlite3.Connection) -> None:
 
     conn.executemany(
         """INSERT INTO purchase_orders
-           (order_id, site_id, drug_id, distributor_id, order_date, delivery_date,
+           (order_id, item_id, site_id, drug_id, distributor_id, order_date, delivery_date,
             lead_time_days, unit_cost, quantity_ordered, status, qty_on_hand_at_order)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         [
             (
-                o["order_id"], o["site_id"], o["drug_id"], o["dist_id"],
+                o["order_id"], _ITEM_IDS[(o["site_id"], o["drug_id"])],
+                o["site_id"], o["drug_id"], o["dist_id"],
                 o["order_date"].isoformat(), o["delivery_date"].isoformat(),
                 o["lead_days"], o["unit_cost"], o["qty"], o["status"],
                 o["qty_on_hand_at_order"],
@@ -576,6 +641,8 @@ def create_view(conn: sqlite3.Connection) -> None:
         CREATE VIEW v_inventory_dashboard AS
         SELECT
             i.snapshot_id,
+            i.inventory_id,
+            i.item_id,
             s.site_id,
             s.site_name,
             s.city,
@@ -633,6 +700,10 @@ def seed() -> None:
 
     # Opens bdm.db, creating the file if it doesn't exist.
     conn = sqlite3.connect(DB_PATH)
+    # SQLite ignores REFERENCES clauses unless this is switched on per
+    # connection. With it on, a row pointing at a missing site, drug or
+    # stock item makes the seed fail instead of saving a broken link.
+    conn.execute("PRAGMA foreign_keys = ON")
     try:
         # Order matters: parent tables (sites, drugs) must be filled before
         # tables that reference them, and the view is created last because
@@ -641,6 +712,7 @@ def seed() -> None:
         insert_distributors(conn)
         insert_sites(conn)
         insert_drugs(conn)
+        insert_stock_items(conn)
         insert_inventory_snapshots(conn)
         seed_purchase_orders(conn)
         create_view(conn)
@@ -649,7 +721,7 @@ def seed() -> None:
         # we never reach this line.
         conn.commit()
         print(f"\nDatabase created: {DB_PATH}")
-        print("Tables: distributors, sites, drugs, inventory_snapshots, purchase_orders")
+        print("Tables: distributors, sites, drugs, stock_items, inventory_snapshots, purchase_orders")
         print("View:   v_inventory_dashboard")
     except Exception:
         conn.rollback()  # undo any half-finished inserts

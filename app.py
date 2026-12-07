@@ -256,10 +256,11 @@ with tab1:
         )
 
         display_df = critical[[
-            "Drug", "Shortage", "site_name", "province", "display_qty",
+            "inventory_id", "Drug", "Shortage", "site_name", "province", "display_qty",
             "Daily Usage", "Weekly Usage", "Monthly Usage",
             "Days of Supply",
         ]].rename(columns={
+            "inventory_id": "Inventory ID",
             "site_name": "Site",
             "province": "Province",
             "display_qty": "Qty on Hand",
@@ -299,7 +300,7 @@ with tab1:
         # Procurement detail panel — driven by a selectbox
         # ---------------------------------------------------------------
         labels = [
-            f"{row['Drug']} — {row['Site']}"
+            f"{row['Inventory ID']} — {row['Drug']} — {row['Site']}"
             for _, row in display_df.iterrows()
         ]
         choice = st.selectbox("View procurement history for:", ["— select a drug —"] + labels)
@@ -307,19 +308,18 @@ with tab1:
         if choice != "— select a drug —":
             idx = labels.index(choice)
             sel = critical.iloc[idx]
-            drug_id = sel["drug_id"]
-            site_id = sel["site_id"]
+            # item_id is the foreign key shared by inventory and orders, so it
+            # picks out every order for this drug at this site.
+            item_id = sel["item_id"]
 
-            orders = po_df[
-                (po_df["drug_id"] == drug_id) & (po_df["site_id"] == site_id)
-            ].merge(
+            orders = po_df[po_df["item_id"] == item_id].merge(
                 dist_df[["distributor_id", "distributor_name", "distributor_type"]],
                 on="distributor_id",
                 how="left",
             ).sort_values("order_date", ascending=False)
 
             st.divider()
-            st.subheader(f"Procurement — {sel['generic_name']} @ {sel['site_name']}")
+            st.subheader(f"Procurement — {sel['generic_name']} @ {sel['site_name']} ({item_id})")
 
             delivered = orders[orders["status"] == "delivered"]
             avg_lead = delivered["lead_time_days"].mean() if len(delivered) > 0 else 0
@@ -377,10 +377,11 @@ with tab1:
             )
 
             recent_display = recent5[[
-                "order_date", "distributor_name",
+                "order_id", "order_date", "distributor_name",
                 "Qty on Hand", "Days Since Last Order", "Units Used", "Qty Ordered",
                 "unit_cost", "Lead (days)", "status",
             ]].rename(columns={
+                "order_id":         "Order ID",
                 "order_date":       "Order Date",
                 "distributor_name": "Distributor",
                 "unit_cost":        "Unit Cost ($)",
@@ -415,10 +416,11 @@ with tab2:
         )
 
         display_full = full[[
-            "Drug", "Shortage", "site_name", "city", "province", "display_qty",
+            "inventory_id", "Drug", "Shortage", "site_name", "city", "province", "display_qty",
             "Daily Usage", "Weekly Usage", "Monthly Usage",
             "Days of Supply", "alert_level",
         ]].rename(columns={
+            "inventory_id": "Inventory ID",
             "site_name":   "Site",
             "city":        "City",
             "province":    "Province",

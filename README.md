@@ -60,6 +60,26 @@ The idea of the procurement history is to start collecting data that can be used
 
 ---
 
+### Record IDs
+
+Every row on screen carries a unique ID, so any line can be referenced exactly:
+
+| ID | Example | Shown in | Identifies |
+|---|---|---|---|
+| Inventory ID | `INV000001` | Full Inventory, Critical Alerts | One stock count: one drug at one site on one date |
+| Order ID | `PO000014` | Procurement table | One purchase order |
+| Item ID | `ITM000001` | Procurement heading | One drug carried at one site |
+
+IDs are sequential and never reused, so they stay unique as daily snapshots and new orders are added. A critical alert keeps the same Inventory ID it has in Full Inventory. Inventory and orders are linked through the `stock_items` table: each snapshot and each purchase order holds an `item_id` foreign key, and the procurement panel looks up orders by that key.
+
+```
+sites ─┐
+       ├─> stock_items (item_id) ─┬─> inventory_snapshots (inventory_id)
+drugs ─┘                          └─> purchase_orders (order_id) <── distributors
+```
+
+---
+
 ## Running Locally
 
 **Requirements:** Python 3.10+
