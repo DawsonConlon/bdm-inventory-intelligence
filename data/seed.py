@@ -2,7 +2,7 @@
 BDM Inventory Intelligence — database seed script.
 
 Creates data/bdm.db from scratch, populates all tables, and creates the
-v_inventory_dashboard view. Idempotent: re-running drops and recreates everything.
+v_inventory_dashboard and v_purchase_orders views. Idempotent: re-running drops and recreates everything.
 
 Run it with:  python data/seed.py
 """
@@ -45,10 +45,12 @@ def create_tables(conn: sqlite3.Connection) -> None:
         DROP TABLE IF EXISTS purchase_orders;
         DROP TABLE IF EXISTS inventory_snapshots;
         DROP TABLE IF EXISTS stock_items;
+        DROP TABLE IF EXISTS drug_shortages;
         DROP TABLE IF EXISTS drugs;
         DROP TABLE IF EXISTS sites;
         DROP TABLE IF EXISTS distributors;
         DROP VIEW  IF EXISTS v_inventory_dashboard;
+        DROP VIEW  IF EXISTS v_purchase_orders;
 
         -- sites: the 5 hospital pharmacies. One row per site.
         CREATE TABLE sites (
@@ -59,21 +61,28 @@ def create_tables(conn: sqlite3.Connection) -> None:
             region    TEXT NOT NULL       -- Prairies / Pacific / Central / Atlantic
         );
 
-        -- drugs: the 5 tracked drugs, including their shortage status.
-        -- Shortage info lives here (not per site) because a shortage is national.
+        -- drugs: the 5 tracked drugs.
         CREATE TABLE drugs (
-            drug_id              TEXT PRIMARY KEY,   -- 'D1'..'D5'
-            generic_name         TEXT NOT NULL,
-            brand_name           TEXT NOT NULL,
-            din                  TEXT NOT NULL,      -- Health Canada Drug Identification Number (TEXT keeps leading zeros)
-            atc_code             TEXT,               -- WHO drug classification code
-            shortage_active      INTEGER NOT NULL DEFAULT 0,  -- SQLite has no boolean: 1 = yes, 0 = no
-            shortage_tier        TEXT,               -- severity, e.g. 'Tier 3'
-            shortage_report_id   TEXT,               -- Health Canada shortage report number
-            shortage_start_date  TEXT,
-            shortage_end_date    TEXT,               -- estimated end
-            shortage_lookup_date TEXT,               -- when we checked the shortage status
-            notes                TEXT
+            drug_id         TEXT PRIMARY KEY,       -- 'D1'..'D5'
+            din             TEXT NOT NULL UNIQUE,   -- Health Canada Drug Identification Number (TEXT keeps leading zeros)
+            generic_name    TEXT NOT NULL,
+            brand_name      TEXT NOT NULL,
+            atc_code        TEXT,                   -- WHO drug classification code
+            dispensing_unit TEXT NOT NULL,          -- the one unit this drug is counted in: 'vials' / 'tablets' / 'IU'
+            notes           TEXT
+        );
+
+        -- drug_shortages: one row per shortage. A shortage is national, so it
+        -- belongs to a drug, not a site. A drug can have several over time; if
+        -- the tier changes, end the old row and add a new one.
+        CREATE TABLE drug_shortages (
+            shortage_id TEXT PRIMARY KEY,                        -- 'SHT000001'
+            drug_id     TEXT NOT NULL REFERENCES drugs(drug_id),
+            tier        TEXT NOT NULL,                           -- severity, e.g. 'Tier 3'
+            report_id   TEXT,                                    -- Health Canada report number; NULL if simulated
+            start_date  TEXT NOT NULL,
+            end_date    TEXT,                                    -- estimated end; NULL if unknown
+            lookup_date TEXT                                     -- when we checked the source; NULL if simulated
         );
 
         -- stock_items: one row per drug carried at a site (5 sites x 5 drugs = 25 rows).
@@ -88,20 +97,15 @@ def create_tables(conn: sqlite3.Connection) -> None:
 
         -- inventory_snapshots: stock level of one drug at one site on one date.
         -- This is the core table the dashboard is built on (5 sites x 5 drugs = 25 rows).
+        -- Only measured values are stored. Days of supply and alert level are
+        -- calculated in v_inventory_dashboard.
         CREATE TABLE inventory_snapshots (
-            snapshot_id        INTEGER PRIMARY KEY AUTOINCREMENT,
-            inventory_id       TEXT    NOT NULL UNIQUE,              -- 'INV000001', shown in the UI
-            item_id            TEXT    NOT NULL REFERENCES stock_items(item_id),  -- foreign key to stock_items
-            site_id            TEXT    NOT NULL REFERENCES sites(site_id),   -- foreign key to sites
-            drug_id            TEXT    NOT NULL REFERENCES drugs(drug_id),   -- foreign key to drugs
-            snapshot_date      TEXT    NOT NULL,
-            qty_on_hand        REAL,                -- NULL allowed: untracked site has no number
-            tracking_status    TEXT    NOT NULL,    -- 'tracked' / 'untracked' / 'negative' (bad data)
-            avg_daily_usage_7d  REAL    NOT NULL,   -- units used per day, last 7 days
-            avg_daily_usage_30d REAL    NOT NULL,   -- units used per day, last 30 days
-            days_of_supply     REAL,                -- qty / avg 7d usage; NULL when it can't be trusted
-            display_qty        TEXT    NOT NULL,    -- ready-to-show text, e.g. '7,700 tablets' or 'N/A'
-            alert_level        TEXT    NOT NULL,    -- 'critical' / 'concern' / 'none' / 'untracked'
+            inventory_id        TEXT PRIMARY KEY,   -- 'INV000001', shown in the UI
+            item_id             TEXT NOT NULL REFERENCES stock_items(item_id),
+            snapshot_date       TEXT NOT NULL,
+            qty_on_hand         REAL,               -- NULL = untracked; negative = bad data
+            avg_daily_usage_7d  REAL NOT NULL,      -- units used per day, last 7 days
+            avg_daily_usage_30d REAL NOT NULL,      -- units used per day, last 30 days
             UNIQUE (item_id, snapshot_date)         -- one stock count per item per day
         );
 
@@ -109,26 +113,22 @@ def create_tables(conn: sqlite3.Connection) -> None:
         CREATE TABLE distributors (
             distributor_id   TEXT PRIMARY KEY,
             distributor_name TEXT NOT NULL,
-            distributor_type TEXT NOT NULL,  -- 'National' or 'Specialty'
-            contact_email    TEXT
+            distributor_type TEXT NOT NULL   -- 'National' or 'Specialty'
         );
 
-        -- purchase_orders: 6 months of procurement history per site per drug.
-        -- Lead times and costs vary by distributor — this is the data that
+        -- purchase_orders: 6 months of procurement history per stock item.
+        -- Delivery times and costs vary by distributor — this is the data that
         -- feeds future ML models for reorder-point and lead-time prediction.
         CREATE TABLE purchase_orders (
-            order_id               TEXT PRIMARY KEY,                    -- 'PO000001'
-            item_id                TEXT    NOT NULL REFERENCES stock_items(item_id),
-            site_id               TEXT    NOT NULL REFERENCES sites(site_id),
-            drug_id                TEXT    NOT NULL REFERENCES drugs(drug_id),
-            distributor_id         TEXT    NOT NULL REFERENCES distributors(distributor_id),
-            order_date             TEXT    NOT NULL,   -- ISO date
-            delivery_date          TEXT    NOT NULL,
-            lead_time_days         INTEGER NOT NULL,
-            unit_cost              REAL    NOT NULL,   -- cost per canonical unit (vial / tablet / IU)
-            quantity_ordered       INTEGER NOT NULL,
-            status                 TEXT    NOT NULL,   -- 'delivered' / 'in_transit' / 'pending'
-            qty_on_hand_at_order   INTEGER             -- stock level when this order was placed; NULL for untracked/negative sites
+            order_id             TEXT PRIMARY KEY,   -- 'PO000001'
+            item_id              TEXT    NOT NULL REFERENCES stock_items(item_id),
+            distributor_id       TEXT    NOT NULL REFERENCES distributors(distributor_id),
+            order_date           TEXT    NOT NULL,   -- ISO date
+            delivery_date        TEXT    NOT NULL,
+            unit_cost            REAL    NOT NULL,   -- cost per dispensing unit (vial / tablet / IU)
+            quantity_ordered     INTEGER NOT NULL,
+            status               TEXT    NOT NULL,   -- 'delivered' / 'in_transit' / 'pending'
+            qty_on_hand_at_order INTEGER             -- stock level when this order was placed; NULL for untracked/negative sites
         );
 
     """)
@@ -174,57 +174,64 @@ def insert_sites(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------------------
 
 def insert_drugs(conn: sqlite3.Connection) -> None:
-    
     """
-    insert the five drugs into the drug table
-    
-     shortage data was sourced from healthproductshortages.ca on 2026-11-11
-     
-     drugs that do not have a shortage are we'll have a value of None
-     
-      Parameters
-         conn : sqlite3.Connection
-             An open connection to the SQLite database file.
-     
-         Returns
-         None
-    
+    Insert the five drugs into the drugs table.
+
+    Names, DINs and ATC codes were looked up in the Health Canada Drug
+    Product Database. dispensing_unit is the single unit each drug is counted in.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        An open connection to the SQLite database file.
+
+    Returns
+    -------
+    None
     """
-    
+    # (drug_id, din, generic_name, brand_name, atc_code, dispensing_unit, notes)
     rows = [
-        
-        #the Meta data for the drugs along with the tear they have
-        
-        (
-            "D1", "Acetylcholine Chloride", "MIOCHOL-E", "02133326", "S01EB",
-            1, "Tier 3", "272933", "2025-12-04", "2027-02-05", SNAPSHOT_DATE,
-            "Ophthalmic surgical (cataract); manufacturing disruption.",
-        ),
-        (
-            "D2", "Hydromorphone HCl", "APO-Hydromorphone", "02364123", "N02AA",
-            0, None, None, None, None, None,
-            "Last shortage resolved 2017-12-14 (Report 26163). No active shortage.",
-        ),
-        (
-            "D3", "Atorvastatin", "Lipitor", "02230711", "C10AA05",
-            0, None, None, None, None, None,
-            "Common statin.",
-        ),
-        (
-            "D4", "Insulin Glargine", "Lantus", "02240292", "A10AE04",
-            0, None, None, None, None, None,
-            "High daily volume long-acting insulin.",
-        ),
-        (
-            "D5", "Metoprolol", "Lopressor", "00648051", "C07AB02",
-            1, "Tier 2", None, "2026-09-15", "2027-03-01", SNAPSHOT_DATE,
-            "Common cardiac beta-blocker. Serious supply disruption; alternatives may require protocol changes.",
-        ),
+        ("D1", "02133326", "Acetylcholine Chloride", "MIOCHOL-E", "S01EB", "vials",
+         "Ophthalmic surgical (cataract); manufacturing disruption."),
+        ("D2", "02364123", "Hydromorphone HCl", "APO-Hydromorphone", "N02AA", "tablets",
+         "Last shortage resolved 2017-12-14 (Report 26163). No active shortage."),
+        ("D3", "02230711", "Atorvastatin", "Lipitor", "C10AA05", "tablets",
+         "Common statin."),
+        ("D4", "02240292", "Insulin Glargine", "Lantus", "A10AE04", "IU",
+         "High daily volume long-acting insulin."),
+        ("D5", "00648051", "Metoprolol", "Lopressor", "C07AB02", "tablets",
+         "Common cardiac beta-blocker."),
     ]
-    conn.executemany(
-        """INSERT INTO drugs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-        rows,
-    )
+    conn.executemany("INSERT INTO drugs VALUES (?,?,?,?,?,?,?)", rows)
+
+
+# ---------------------------------------------------------------------------
+# Drug shortages
+# ---------------------------------------------------------------------------
+
+def insert_drug_shortages(conn: sqlite3.Connection) -> None:
+    """
+    Insert one row per drug shortage.
+
+    SHT000001 was looked up by hand on healthproductshortages.ca on 2026-11-11.
+    SHT000002 is simulated to demonstrate a Tier 2 shortage, so it has no
+    report number or lookup date.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        An open connection to the SQLite database file.
+
+    Returns
+    -------
+    None
+    """
+    # (shortage_id, drug_id, tier, report_id, start_date, end_date, lookup_date)
+    rows = [
+        ("SHT000001", "D1", "Tier 3", "272933", "2025-12-04", "2027-02-05", SNAPSHOT_DATE),
+        ("SHT000002", "D5", "Tier 2", None,     "2026-09-15", "2027-03-01", None),
+    ]
+    conn.executemany("INSERT INTO drug_shortages VALUES (?,?,?,?,?,?,?)", rows)
 
 
 # ---------------------------------------------------------------------------
@@ -270,72 +277,17 @@ def insert_stock_items(conn: sqlite3.Connection) -> None:
 # Inventory snapshots
 # ---------------------------------------------------------------------------
 
-def _snap(site_id, drug_id, qty, avg7, avg30, days, alert, tracking, unit):
-    """
-    Build one inventory_snapshots row tuple
-
-    Handles display formatting and NULL logic for untracked and negative
-    stock sites so the dashboard never shows a misleading days-of-supply value.
-
-    Parameters
-    ----------
-    site_id : str
-        Foreign key to sites table, e.g. 'S01'.
-    drug_id : str
-        Foreign key to drugs table, e.g. 'D1'.
-    qty : float or None
-        Raw quantity on hand. None for untracked; negative values are valid inputs.
-    avg7 : float
-        Average daily usage over the last 7 days.
-    avg30 : float
-        Average daily usage over the last 30 days.
-    days : float or None
-        Pre-calculated days of supply (qty / avg7). Pass None for untracked/negative.
-    alert : str
-        Alert level — 'critical', 'concern', 'none', or 'untracked'.
-    tracking : str
-        Tracking status — 'tracked', 'untracked', or 'negative'.
-    unit : str
-        Canonical dispensing unit label, e.g. 'vials', 'tablets', 'IU'.
-
-    Returns
-    -------
-    tuple
-        One row in the column order expected by insert_inventory_snapshots()
-    
-    """
-    
-    #display N/A for untracked and negative values
-    if tracking in ("untracked", "negative"):
-        display = "N/A"
-        days_val = None
-        qty_val = qty  # preserves NULL or negative as-is
-        
-    else:
-        qty_val = qty
-        days_val = days
-        # Format qty with commas
-        # e.g. 7700 -> "7,700 tablets"
-        display = f"{int(qty):,} {unit}"
-    # Tuple order must match the column list in insert_inventory_snapshots().
-    item_id = _ITEM_IDS[(site_id, drug_id)]
-    return (item_id, site_id, drug_id, SNAPSHOT_DATE, qty_val, tracking, avg7, avg30, days_val, display, alert)
-
-
 def insert_inventory_snapshots(conn: sqlite3.Connection) -> None:
-    '''
+    """
     Insert all 25 inventory snapshot rows into the inventory_snapshots table.
 
     One row per site/drug combination (5 sites × 5 drugs). Values were
-    researched and approved by Dawson on 2026-11-11. Alert levels follow
-    these cutoffs:
-        critical  : ≤ 7 days of supply
-        concern   : 8–14 days of supply
-        none      : ≥ 15 days of supply
-        untracked : qty is NULL or negative — days of supply cannot be calculated
+    researched and approved by Dawson on 2026-11-11, chosen so the dashboard
+    shows every inventory state.
 
-    Each drug is seeded with a deliberate mix of alert levels across its 5 sites
-    so the dashboard demonstrates all meaningful inventory states.
+    Only measured values go in. Days of supply and alert level are calculated
+    by v_inventory_dashboard, so changing a quantity here changes its alert.
+    The comment beside each row is the result to expect.
 
     Parameters
     ----------
@@ -345,61 +297,55 @@ def insert_inventory_snapshots(conn: sqlite3.Connection) -> None:
     Returns
     -------
     None
-    '''
+    """
+    # (site_id, drug_id, qty_on_hand, avg_daily_usage_7d, avg_daily_usage_30d)
     rows = [
         # D1 — Acetylcholine Chloride (vials) — Active Shortage Tier 3
-        _snap("S01","D1", 32,   8,    7,    4.0,  "critical",  "tracked",   "vials"),
-        _snap("S02","D1", 72,   6,    5,    12.0, "concern",   "tracked",   "vials"),
-        _snap("S03","D1", 180,  9,    9,    20.0, "none",      "tracked",   "vials"),
-        _snap("S04","D1", 49,   7,    7,    7.0,  "critical",  "tracked",   "vials"),
-        _snap("S05","D1", None, 4,    4,    None, "untracked", "untracked", "vials"),  # edge case: no data
+        ("S01", "D1", 32,    8,    7),      # 4 days, critical
+        ("S02", "D1", 72,    6,    5),      # 12 days, concern
+        ("S03", "D1", 180,   9,    9),      # 20 days, healthy
+        ("S04", "D1", 49,    7,    7),      # 7 days, critical
+        ("S05", "D1", None,  4,    4),      # untracked: no data
 
         # D2 — Hydromorphone HCl 2mg (tablets) — No Shortage
-        _snap("S01","D2", 7700, 220,  200,  35.0, "none",      "tracked",   "tablets"),
-        _snap("S02","D2", 1980, 180,  170,  11.0, "concern",   "tracked",   "tablets"),
-        _snap("S03","D2", 750,  150,  140,  5.0,  "critical",  "tracked",   "tablets"),
-        _snap("S04","D2", -40,  160,  155,  None, "untracked", "negative",  "tablets"),  # edge case: bad data
-        _snap("S05","D2", 2400, 120,  115,  20.0, "none",      "tracked",   "tablets"),
+        ("S01", "D2", 7700,  220,  200),    # 35 days, healthy
+        ("S02", "D2", 1980,  180,  170),    # 11 days, concern
+        ("S03", "D2", 750,   150,  140),    # 5 days, critical
+        ("S04", "D2", -40,   160,  155),    # negative: bad data
+        ("S05", "D2", 2400,  120,  115),    # 20 days, healthy
 
         # D3 — Atorvastatin (tablets) — No Shortage
-        _snap("S01","D3", 1890, 90,   85,   21.0, "none",      "tracked",   "tablets"),
-        _snap("S02","D3", 1200, 80,   78,   15.0, "none",      "tracked",   "tablets"),
-        _snap("S03","D3", 1000, 100,  95,   10.0, "concern",   "tracked",   "tablets"),
-        _snap("S04","D3", 350,  70,   68,   5.0,  "critical",  "tracked",   "tablets"),
-        _snap("S05","D3", 975,  65,   60,   15.0, "none",      "tracked",   "tablets"),
+        ("S01", "D3", 1890,  90,   85),     # 21 days, healthy
+        ("S02", "D3", 1200,  80,   78),     # 15 days, healthy
+        ("S03", "D3", 1000,  100,  95),     # 10 days, concern
+        ("S04", "D3", 350,   70,   68),     # 5 days, critical
+        ("S05", "D3", 975,   65,   60),     # 15 days, healthy
 
         # D4 — Insulin Glargine (IU) — No Shortage
-        _snap("S01","D4", 36000, 1600, 1500, 22.5, "none",     "tracked",   "IU"),
-        _snap("S02","D4", 27000, 1800, 1700, 15.0, "none",     "tracked",   "IU"),
-        _snap("S03","D4", 18000, 2000, 1900, 9.0,  "concern",  "tracked",   "IU"),
-        _snap("S04","D4", 14000, 1400, 1400, 10.0, "concern",  "tracked",   "IU"),
-        _snap("S05","D4", 7200,  1200, 1100, 6.0,  "critical", "tracked",   "IU"),
+        ("S01", "D4", 36000, 1600, 1500),   # 22.5 days, healthy
+        ("S02", "D4", 27000, 1800, 1700),   # 15 days, healthy
+        ("S03", "D4", 18000, 2000, 1900),   # 9 days, concern
+        ("S04", "D4", 14000, 1400, 1400),   # 10 days, concern
+        ("S05", "D4", 7200,  1200, 1100),   # 6 days, critical
 
         # D5 — Metoprolol (tablets) — Active Shortage Tier 2
-        _snap("S01","D5", 2250, 150,  145,  15.0, "none",      "tracked",   "tablets"),
-        _snap("S02","D5", 1920, 160,  155,  12.0, "concern",   "tracked",   "tablets"),
-        _snap("S03","D5", 980,  140,  130,  7.0,  "critical",  "tracked",   "tablets"),
-        _snap("S04","D5", 1800, 120,  115,  15.0, "none",      "tracked",   "tablets"),
-        _snap("S05","D5", 1200, 100,  95,   12.0, "concern",   "tracked",   "tablets"),
+        ("S01", "D5", 2250,  150,  145),    # 15 days, healthy
+        ("S02", "D5", 1920,  160,  155),    # 12 days, concern
+        ("S03", "D5", 980,   140,  130),    # 7 days, critical
+        ("S04", "D5", 1800,  120,  115),    # 15 days, healthy
+        ("S05", "D5", 1200,  100,  95),     # 12 days, concern
     ]
-    # snapshot_id is not listed: AUTOINCREMENT fills it in automatically
-    # (1, 2, 3 ... in the order rows are inserted). inventory_id is the
-    # readable version of that same number, e.g. snapshot 1 -> 'INV000001'.
-    # It is filled in with an UPDATE right after the insert so it always
-    # matches the counter SQLite assigned.
+    # Number the rows INV000001, INV000002 ... in the order listed, and swap
+    # each site/drug pair for its item_id.
     conn.executemany(
         """INSERT INTO inventory_snapshots
-           (inventory_id, item_id, site_id, drug_id, snapshot_date, qty_on_hand,
-            tracking_status, avg_daily_usage_7d, avg_daily_usage_30d,
-            days_of_supply, display_qty, alert_level)
-           VALUES ('pending-' || ? || '-' || ?, ?,?,?,?,?,?,?,?,?,?,?)""",
-        # 'pending-<item_id>-<date>' is a unique placeholder until the UPDATE below
-        [(r[0], r[3]) + r for r in rows],
-    )
-    conn.execute(
-        """UPDATE inventory_snapshots
-           SET inventory_id = 'INV' || printf('%06d', snapshot_id)
-           WHERE inventory_id LIKE 'pending-%'"""
+           (inventory_id, item_id, snapshot_date, qty_on_hand,
+            avg_daily_usage_7d, avg_daily_usage_30d)
+           VALUES (?,?,?,?,?,?)""",
+        [
+            (f"INV{n:06d}", _ITEM_IDS[(site_id, drug_id)], SNAPSHOT_DATE, qty, avg7, avg30)
+            for n, (site_id, drug_id, qty, avg7, avg30) in enumerate(rows, start=1)
+        ],
     )
 
 
@@ -425,11 +371,11 @@ def insert_distributors(conn: sqlite3.Connection) -> None:
     
     """
     rows = [
-        ("DIST01", "McKesson Canada",       "National",  "hospital.orders@mckesson.ca"),
-        ("DIST02", "Cardinal Health Canada", "National",  "hospital.supply@cardinalhealth.ca"),
-        ("DIST03", "Innomar Strategies",     "Specialty", "specialty@innomar.com"),
+        ("DIST01", "McKesson Canada", "National"),
+        ("DIST02", "Cardinal Health Canada", "National"),
+        ("DIST03", "Innomar Strategies", "Specialty"),
     ]
-    conn.executemany("INSERT INTO distributors VALUES (?,?,?,?)", rows)
+    conn.executemany("INSERT INTO distributors VALUES (?,?,?)", rows)
     print("Distributors inserted.")
 
 
@@ -555,7 +501,6 @@ def seed_purchase_orders(conn: sqlite3.Connection) -> None:
                     "drug_id":       drug_id,
                     "order_date":    order_date,
                     "delivery_date": delivery_date,
-                    "lead_days":     lead_days,
                     "unit_cost":     unit_cost,
                     "qty":           qty,
                     "status":        status,
@@ -592,15 +537,14 @@ def seed_purchase_orders(conn: sqlite3.Connection) -> None:
 
     conn.executemany(
         """INSERT INTO purchase_orders
-           (order_id, item_id, site_id, drug_id, distributor_id, order_date, delivery_date,
-            lead_time_days, unit_cost, quantity_ordered, status, qty_on_hand_at_order)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+           (order_id, item_id, distributor_id, order_date, delivery_date,
+            unit_cost, quantity_ordered, status, qty_on_hand_at_order)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
         [
             (
-                o["order_id"], _ITEM_IDS[(o["site_id"], o["drug_id"])],
-                o["site_id"], o["drug_id"], o["dist_id"],
+                o["order_id"], _ITEM_IDS[(o["site_id"], o["drug_id"])], o["dist_id"],
                 o["order_date"].isoformat(), o["delivery_date"].isoformat(),
-                o["lead_days"], o["unit_cost"], o["qty"], o["status"],
+                o["unit_cost"], o["qty"], o["status"],
                 o["qty_on_hand_at_order"],
             )
             for o in all_rows
@@ -610,39 +554,62 @@ def seed_purchase_orders(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Dashboard view
+# Views
 # ---------------------------------------------------------------------------
 
-def create_view(conn: sqlite3.Connection) -> None:
-    
-    
+def create_views(conn: sqlite3.Connection) -> None:
     """
-    Create the v_inventory_dashboard view.
+    Create the two views the Streamlit app reads from.
 
-    This view joins inventory_snapshots, sites, and drugs into a single flat
-    table so the Streamlit app can query all dashboard data with a simple
-    SELECT * FROM v_inventory_dashboard without writing any JOINs itself.
+    A view stores no data. It is a saved query that runs against the tables at
+    read time, so its calculated columns can never be out of date.
 
-    The view stores no data — it is a saved query that runs against the
-    underlying tables at read time, so it always reflects the current state
-    of the database.
+    v_inventory_dashboard
+        One row per stock item, using its most recent snapshot, with site,
+        drug and shortage details attached. Calculates:
+            tracking_status : 'untracked' (NULL qty), 'negative' or 'tracked'
+            days_of_supply  : qty_on_hand / avg_daily_usage_7d; NULL if not tracked
+            alert_level     : 'critical' (<= 7 days), 'concern' (<= 14),
+                              'none' (healthy) or 'untracked'
+            display_qty     : e.g. '7,700 tablets', or 'N/A' if not tracked
+        Shortage columns describe the shortage active on the snapshot date.
+
+    v_purchase_orders
+        Every purchase order plus lead_time_days (delivery date - order date).
 
     Parameters
+    ----------
     conn : sqlite3.Connection
         An open connection to the SQLite database file.
 
     Returns
+    -------
     None
     """
-    
-   
     conn.execute("""
         CREATE VIEW v_inventory_dashboard AS
+        WITH latest AS (
+            -- newest snapshot of each item, with its stock status and days of supply
+            SELECT
+                i.*,
+                CASE
+                    WHEN i.qty_on_hand IS NULL THEN 'untracked'
+                    WHEN i.qty_on_hand < 0     THEN 'negative'
+                    ELSE 'tracked'
+                END AS tracking_status,
+                CASE
+                    WHEN i.qty_on_hand >= 0 AND i.avg_daily_usage_7d > 0
+                    THEN i.qty_on_hand / i.avg_daily_usage_7d
+                END AS days_of_supply
+            FROM inventory_snapshots i
+            WHERE i.snapshot_date = (
+                SELECT MAX(x.snapshot_date) FROM inventory_snapshots x
+                WHERE  x.item_id = i.item_id
+            )
+        )
         SELECT
-            i.snapshot_id,
-            i.inventory_id,
-            i.item_id,
+            l.inventory_id,
+            l.item_id,
             s.site_id,
             s.site_name,
             s.city,
@@ -653,19 +620,47 @@ def create_view(conn: sqlite3.Connection) -> None:
             d.brand_name,
             d.din,
             d.atc_code,
-            d.shortage_active,
-            d.shortage_tier,
-            i.snapshot_date,
-            i.qty_on_hand,
-            i.tracking_status,
-            i.avg_daily_usage_7d,
-            i.avg_daily_usage_30d,
-            i.days_of_supply,
-            i.display_qty,
-            i.alert_level
-        FROM  inventory_snapshots i
-        JOIN  sites s ON i.site_id  = s.site_id   -- attach site details to each row
-        JOIN  drugs d ON i.drug_id  = d.drug_id   -- attach drug + shortage details
+            d.dispensing_unit,
+            sh.shortage_id IS NOT NULL AS shortage_active,      -- 1 = yes, 0 = no
+            sh.tier                    AS shortage_tier,
+            sh.start_date              AS shortage_start_date,
+            l.snapshot_date,
+            l.qty_on_hand,
+            l.tracking_status,
+            l.avg_daily_usage_7d,
+            l.avg_daily_usage_30d,
+            l.days_of_supply,
+            CASE
+                WHEN l.tracking_status = 'tracked'
+                THEN printf('%,d %s', CAST(l.qty_on_hand AS INTEGER), d.dispensing_unit)
+                ELSE 'N/A'
+            END AS display_qty,
+            CASE
+                WHEN l.tracking_status <> 'tracked' THEN 'untracked'
+                WHEN l.days_of_supply <= 7          THEN 'critical'
+                WHEN l.days_of_supply <= 14         THEN 'concern'
+                ELSE 'none'
+            END AS alert_level
+        FROM  latest l
+        JOIN  stock_items k ON k.item_id = l.item_id   -- item -> which site and drug
+        JOIN  sites s       ON s.site_id = k.site_id
+        JOIN  drugs d       ON d.drug_id = k.drug_id
+        -- LEFT JOIN keeps drugs with no shortage. LIMIT 1 means overlapping
+        -- shortages can never list the same stock item twice.
+        LEFT JOIN drug_shortages sh ON sh.shortage_id = (
+            SELECT x.shortage_id FROM drug_shortages x
+            WHERE  x.drug_id = k.drug_id
+              AND  x.start_date <= l.snapshot_date
+              AND  (x.end_date IS NULL OR x.end_date >= l.snapshot_date)
+            ORDER BY x.start_date DESC LIMIT 1
+        )
+    """)
+    conn.execute("""
+        CREATE VIEW v_purchase_orders AS
+        SELECT
+            p.*,
+            CAST(ROUND(julianday(p.delivery_date) - julianday(p.order_date)) AS INTEGER) AS lead_time_days
+        FROM purchase_orders p
     """)
 
 
@@ -680,8 +675,7 @@ def seed() -> None:
     Build the database from scratch and populate all tables.
 
     Creates data/bdm.db (or /tmp/bdm.db on Streamlit Cloud), drops and
-    recreates all tables, inserts all seed data, and creates the dashboard
-    view. The entire operation runs inside a single transaction — if any
+    recreates all tables, inserts all seed data, and creates the views. The entire operation runs inside a single transaction — if any
     step fails, all changes are rolled back and the database is left clean.
 
     Called automatically by app.py on first run if bdm.db does not exist.
@@ -706,23 +700,24 @@ def seed() -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     try:
         # Order matters: parent tables (sites, drugs) must be filled before
-        # tables that reference them, and the view is created last because
-        # it reads from the tables above.
+        # tables that reference them, and the views are created last because
+        # they read from the tables above.
         create_tables(conn)
         insert_distributors(conn)
         insert_sites(conn)
         insert_drugs(conn)
+        insert_drug_shortages(conn)
         insert_stock_items(conn)
         insert_inventory_snapshots(conn)
         seed_purchase_orders(conn)
-        create_view(conn)
+        create_views(conn)
 
         # Nothing is saved to disk until commit(). If any step above fails,
         # we never reach this line.
         conn.commit()
         print(f"\nDatabase created: {DB_PATH}")
-        print("Tables: distributors, sites, drugs, stock_items, inventory_snapshots, purchase_orders")
-        print("View:   v_inventory_dashboard")
+        print("Tables: distributors, sites, drugs, drug_shortages, stock_items, inventory_snapshots, purchase_orders")
+        print("Views:  v_inventory_dashboard, v_purchase_orders")
     except Exception:
         conn.rollback()  # undo any half-finished inserts
         raise            # re-raise so you still see the real error

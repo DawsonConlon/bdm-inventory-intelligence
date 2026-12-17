@@ -49,7 +49,7 @@ Files currently in the repo:
 - `.gitignore` — excludes `data/bdm.db`, `.DS_Store`, `__pycache__`
 - `data/seed.py` — database seed script (complete and working)
 - `app.py` — Streamlit UI (Pieces 3–5 — complete, tabs + procurement detail panel)
-- `data/seed.py` — seeds 6 tables: distributors, sites, drugs, stock_items, inventory_snapshots, purchase_orders (471 procurement rows)
+- `data/seed.py` — seeds 7 tables: distributors, sites, drugs, drug_shortages, stock_items, inventory_snapshots, purchase_orders (471 procurement rows)
 - `.streamlit/config.toml` — global theme: `#1F2123` background, `#2B2E31` sidebar, `#E6E7E8` text, `#F4A982` accent, `#90330B` shortage row highlight
 - `.claude/launch.json` — browser preview config for Claude Code desktop app
 
@@ -85,9 +85,11 @@ bdm-inventory-intelligence/
 
 ---
 
-## Database Design — 6 Tables
+## Database Design — 7 Tables
 
-Keys (added 2026-12-07): every table has a unique primary key that is never reused. `stock_items` (one row per site/drug pair, `item_id` = `ITM000001`..`ITM000025`) links the two fact tables: `inventory_snapshots.item_id` and `purchase_orders.item_id` are foreign keys to it. `inventory_snapshots.inventory_id` (`INV000001`, derived from `snapshot_id`) is shown in both dashboard tabs; `purchase_orders.order_id` (`PO000001`..`PO000471`) is shown in the procurement table. Foreign keys are enforced during seeding (`PRAGMA foreign_keys = ON`).
+Updated 2026-12-17 on `dev`. Diagram: `docs/diagrams/er-proposed.png`.
+
+Keys (added 2026-12-07): every table has a unique primary key that is never reused. `stock_items` (one row per site/drug pair, `item_id` = `ITM000001`..`ITM000025`) links the two fact tables: `inventory_snapshots.item_id` and `purchase_orders.item_id` are foreign keys to it. `inventory_snapshots.inventory_id` (`INV000001`) is shown in both dashboard tabs; `purchase_orders.order_id` (`PO000001`..`PO000471`) is shown in the procurement table. Foreign keys are enforced during seeding (`PRAGMA foreign_keys = ON`).
 
 ### Table 1: `sites` (simulated)
 
@@ -101,7 +103,7 @@ Keys (added 2026-12-07): every table has a unique primary key that is never reus
 
 ### Table 2: `drugs`
 
-All DINs confirmed from Health Canada DPD. Shortage flags sourced manually from healthproductshortages.ca on 2026-11-11.
+All DINs confirmed from Health Canada DPD. Shortage columns below are stored in `drug_shortages` (Table 7). D1's shortage was looked up manually on healthproductshortages.ca on 2026-11-11; D5's is simulated. Each drug also has a `dispensing_unit`.
 
 | drug_id | generic_name | brand_name | din | shortage_active | shortage_tier | notes |
 |---|---|---|---|---|---|---|
@@ -112,6 +114,8 @@ All DINs confirmed from Health Canada DPD. Shortage flags sourced manually from 
 | D5 | Metoprolol | Lopressor | 00648051 | Yes | Tier 2 | Serious supply disruption; alternatives may require protocol changes. Active since 2026-09-15, runs to 2027-03-01. ATC: C07AB02 |
 
 ### Table 3: `inventory_snapshots` — 25 Approved Rows
+
+Only quantity and usage are stored. Days of supply and alert level below are calculated by the view.
 
 All values approved by Dawson on 2026-11-11. Rows marked * have avg_7d diverging from avg_30d (simulated trending demand). days_of_supply = qty_on_hand / avg_daily_usage_7d.
 
@@ -171,17 +175,17 @@ Alert levels: `critical` (≤7 days), `concern` (8–14 days), `none` (>14 days)
 
 3 rows. Real Canadian hospital drug distributors.
 
-| distributor_id | distributor_name | distributor_type | contact_email |
-|---|---|---|---|
-| DIST01 | McKesson Canada | National | hospital.orders@mckesson.ca |
-| DIST02 | Cardinal Health Canada | National | hospital.supply@cardinalhealth.ca |
-| DIST03 | Innomar Strategies | Specialty | specialty@innomar.com |
+| distributor_id | distributor_name | distributor_type |
+|---|---|---|
+| DIST01 | McKesson Canada | National |
+| DIST02 | Cardinal Health Canada | National |
+| DIST03 | Innomar Strategies | Specialty |
 
 ### Table 5: `purchase_orders`
 
 471 rows. 6 months of procurement history (May 12 – Nov 11, 2026). Generated programmatically with `random.Random(42)` fixed seed — reproducible on every run.
 
-Key columns: `order_id` (PK, `PO000001`), `item_id` (FK → stock_items), `site_id`, `drug_id`, `distributor_id`, `order_date`, `delivery_date`, `lead_time_days`, `unit_cost`, `quantity_ordered`, `status` (delivered / in_transit / pending)
+Key columns: `order_id` (PK, `PO000001`), `item_id` (FK → stock_items), `distributor_id`, `order_date`, `delivery_date`, `unit_cost`, `quantity_ordered`, `status` (delivered / in_transit / pending)
 
 Distributor assignment logic:
 - Innomar (DIST03) is primary for Acetylcholine (D1 — shortage drug); fastest lead 1–4 days
@@ -191,19 +195,30 @@ Distributor assignment logic:
 
 Strategic purpose: this table is the foundation for future ML lead-time prediction and reorder-point optimization models (Dawson's vision).
 
-### Final deliverable view: `v_inventory_dashboard`
+### Table 6: `stock_items`
 
-A flat SQL view joining all 4 tables. The Streamlit UI queries this view. The 7-day alert screen runs:
+25 rows, one per drug carried at a site. `item_id` (PK), `site_id`, `drug_id` (FKs).
+
+### Table 7: `drug_shortages`
+
+| shortage_id | drug_id | tier | report_id | start_date | end_date | lookup_date |
+|---|---|---|---|---|---|---|
+| SHT000001 | D1 | Tier 3 | 272933 | 2025-12-04 | 2027-02-05 | 2026-11-11 |
+| SHT000002 | D5 | Tier 2 | NULL (simulated) | 2026-09-15 | 2027-03-01 | NULL (simulated) |
+
+### Views
+
+- `v_inventory_dashboard`: joins snapshots, stock items, sites, drugs and active shortages. Uses each item's latest snapshot and calculates `tracking_status`, `days_of_supply`, `display_qty` and `alert_level`. Both dashboard tabs read from it.
+- `v_purchase_orders`: every order plus calculated `lead_time_days`.
+
+The 7-day question as SQL:
 
 ```sql
-SELECT s.site_name, s.province, d.generic_name,
-       i.display_qty, i.days_of_supply, i.alert_level,
-       d.shortage_tier
-FROM   inventory_snapshots i
-JOIN   sites  s ON i.site_id  = s.site_id
-JOIN   drugs  d ON i.drug_id  = d.drug_id
-WHERE  i.alert_level = 'critical'
-ORDER  BY i.days_of_supply ASC;
+SELECT site_name, province, generic_name, display_qty,
+       days_of_supply, shortage_tier, shortage_start_date
+FROM   v_inventory_dashboard
+WHERE  alert_level = 'critical'
+ORDER  BY days_of_supply;
 ```
 
 ---
@@ -253,7 +268,7 @@ ORDER  BY i.days_of_supply ASC;
 ## Current State — End of Day 7 (2026-11-16)
 
 **Complete:**
-- `data/seed.py` — idempotent, runs cleanly, all 6 tables populated, view created, 471 POs seeded
+- `data/seed.py` — idempotent, runs cleanly, all 7 tables populated, views created, 471 POs seeded
 - `requirements.txt`
 - `.gitignore`
 - All data designed, approved, and seeded
