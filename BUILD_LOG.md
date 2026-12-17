@@ -38,15 +38,14 @@ Core question the tool must answer: **Which drugs, at which sites, have 7 days o
 
 ## Data Architecture
 
-Seven relational tables (updated 2026-12-17, see `docs/diagrams/er-proposed.png`):
+Six relational tables (updated 2026-12-07):
 
 1.  **`sites`** — 5 hospital pharmacy locations across Canadian provinces (simulated, realistic names and cities). PK `site_id` (`S01`)
-2.  **`drugs`** — 5 chosen drugs with DINs, ATC codes and one dispensing unit each (Health Canada DPD). PK `drug_id` (`D1`)
+2.  **`drugs`** — 5 chosen drugs with DINs, strengths, canonical units, and shortage flags (Health Canada DPD + Health Product Shortages Canada). PK `drug_id` (`D1`)
 3.  **`distributors`** — 3 Canadian hospital drug distributors. PK `distributor_id` (`DIST01`)
 4.  **`stock_items`** — 25 rows, one per drug carried at a site. PK `item_id` (`ITM000001`); FKs to `sites` and `drugs`; `UNIQUE(site_id, drug_id)`. Links inventory to procurement
-5.  **`inventory_snapshots`** — 25 rows (5 sites × 5 drugs): qty on hand and avg daily usage (simulated stock, researched usage baselines). Days of supply and alert level are calculated in `v_inventory_dashboard`. PK `inventory_id` (`INV000001`); FK `item_id`; `UNIQUE(item_id, snapshot_date)`
-6.  **`purchase_orders`** — 471 rows, 6 months of procurement history. PK `order_id` (`PO000001`); FKs `item_id` and `distributor_id`. Lead time is calculated in `v_purchase_orders`
-7.  **`drug_shortages`** — 2 rows, one per shortage: tier, report number, dates. PK `shortage_id` (`SHT000001`); FK `drug_id`
+5.  **`inventory_snapshots`** — 25 rows (5 sites × 5 drugs): qty on hand, avg daily usage, days of supply, alert status (simulated stock, researched usage baselines). PK `snapshot_id`, readable `inventory_id` (`INV000001`); FK `item_id`; `UNIQUE(item_id, snapshot_date)`
+6.  **`purchase_orders`** — 471 rows, 6 months of procurement history. PK `order_id` (`PO000001`); FKs `item_id` and `distributor_id`
 
 `drug_alternatives` was designed and later descoped (see 2026-11-16 decision).
 
@@ -575,34 +574,3 @@ Source credit included: healthproductshortages.ca
 
 - README screenshots predate the ID columns and should be retaken
 - Streamlit Cloud only reseeds when the database file is missing; reboot the deployed app if it still shows the old tables
-
-------------------------------------------------------------------------
-
-### Day 9 — 2026-12-17
-
-#### Accomplished (dev branch only, awaiting Dawson's testing)
-
-**Database redesign (`data/seed.py`):**
-
-- New `drug_shortages` table: shortage details moved out of `drugs`, so a drug can have a shortage history
-- `inventory_snapshots`: `inventory_id` is now the primary key; removed `snapshot_id`, `site_id`, `drug_id`, and the stored `tracking_status`, `days_of_supply`, `display_qty`, `alert_level`
-- `purchase_orders`: removed `site_id`, `drug_id` and stored `lead_time_days`
-- `drugs`: added `dispensing_unit`; `din` is now unique
-- `distributors`: removed the unsourced `contact_email`
-- `v_inventory_dashboard` now calculates days of supply, alert level, tracking status and display quantity, uses only each item's latest snapshot, and attaches the shortage active on the snapshot date
-- New `v_purchase_orders` view calculates `lead_time_days`
-- Metoprolol's shortage is marked as simulated: no report number or lookup date
-
-**UI (`app.py`):** "Shortage Started" column added to both tabs.
-
-**Verified:** all 25 dashboard rows and 471 orders match the previous database on every shared column; alert boundaries at 7 and 14 days; app run headlessly with all 6 procurement panels and the Calgary filter.
-
-#### Decisions Made
-
-- Show shortage tier and start date beside each snapshot — Dawson's direction
-- Adopt the proposed database design on dev and test before merging — Dawson's direction
-
-#### Open Questions
-
-- `main` and `dev` now use different database layouts: delete `data/bdm.db` after switching branches so it rebuilds
-- README screenshots still need retaking

@@ -27,9 +27,8 @@ def load_data():
     """
     Load the full inventory dashboard view from the database.
 
-    Reads from v_inventory_dashboard, a SQL view that joins sites, drugs, active
-    shortages and the most recent inventory snapshot for each drug-site pair,
-    and calculates days of supply and alert level. Caching
+    Reads from v_inventory_dashboard, a SQL view that pre-joins sites, drugs,
+    and the most recent inventory snapshot for each drug-site pair. Caching
     with @st.cache_data means the query runs once per session; Streamlit
     re-runs the script on every user interaction, but the data is reused.
 
@@ -38,7 +37,7 @@ def load_data():
     pd.DataFrame
         One row per drug-site combination. Key columns: generic_name,
         site_name, province, alert_level, days_of_supply, shortage_active,
-        shortage_tier, shortage_start_date, display_qty, avg_daily_usage_7d, avg_daily_usage_30d.
+        shortage_tier, display_qty, avg_daily_usage_7d, avg_daily_usage_30d.
     """
     conn = sqlite3.connect(DB_PATH)
     df = pd.read_sql_query("SELECT * FROM v_inventory_dashboard", conn)
@@ -56,12 +55,12 @@ def load_purchase_orders():
     Returns
     -------
     pd.DataFrame
-        All rows from v_purchase_orders. Key columns: item_id,
+        All rows from purchase_orders. Key columns: drug_id, site_id,
         distributor_id, order_date, quantity_ordered, qty_on_hand_at_order,
-        unit_cost, lead_time_days (calculated by the view), status.
+        unit_cost, lead_time_days, status.
     """
     conn = sqlite3.connect(DB_PATH)
-    df = pd.read_sql_query("SELECT * FROM v_purchase_orders", conn)
+    df = pd.read_sql_query("SELECT * FROM purchase_orders", conn)
     conn.close()
     return df
 
@@ -243,7 +242,6 @@ with tab1:
             lambda r: r["shortage_tier"] if r["shortage_active"] == 1 else "None",
             axis=1,
         )
-        critical["Shortage Started"] = critical["shortage_start_date"].fillna("—")
         critical["Days of Supply"] = critical["days_of_supply"].map(
             lambda x: f"{x:.1f}" if pd.notna(x) else "N/A"
         )
@@ -258,7 +256,7 @@ with tab1:
         )
 
         display_df = critical[[
-            "inventory_id", "Drug", "Shortage", "Shortage Started", "site_name", "province", "display_qty",
+            "inventory_id", "Drug", "Shortage", "site_name", "province", "display_qty",
             "Daily Usage", "Weekly Usage", "Monthly Usage",
             "Days of Supply",
         ]].rename(columns={
@@ -404,7 +402,6 @@ with tab2:
             lambda r: r["shortage_tier"] if r["shortage_active"] == 1 else "None",
             axis=1,
         )
-        full["Shortage Started"] = full["shortage_start_date"].fillna("—")
         full["Days of Supply"] = full["days_of_supply"].map(
             lambda x: f"{x:.1f}" if pd.notna(x) else "N/A"
         )
@@ -419,7 +416,7 @@ with tab2:
         )
 
         display_full = full[[
-            "inventory_id", "Drug", "Shortage", "Shortage Started", "site_name", "city", "province", "display_qty",
+            "inventory_id", "Drug", "Shortage", "site_name", "city", "province", "display_qty",
             "Daily Usage", "Weekly Usage", "Monthly Usage",
             "Days of Supply", "alert_level",
         ]].rename(columns={
